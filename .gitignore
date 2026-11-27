@@ -1,0 +1,5 @@
+.venv/
+__pychache__/
+*.duckdb
+*./duckdb.wal
+.env
