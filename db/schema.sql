@@ -60,3 +60,8 @@ INSERT OR IGNORE INTO categories (id, name, type, is_essential) VALUES
     (7, 'Зарплата', 'income', FALSE),
     (8, 'Подработка', 'income', FALSE);
 
+
+-- Миграция под ETL-импорт и ONNX-эмбеддинги
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS tx_hash VARCHAR;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS note_embedding __VEC_TYPE__;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_hash ON transactions(tx_hash);

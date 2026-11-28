@@ -97,6 +97,27 @@ def add_goal(
         """,
         [name.strip(), target_amount, current_amount, deadline, priority],
     )
+VEC_TYPE = "FLOAT" + chr(91) + "384" + chr(93)
+
+
+def bulk_insert_transactions(
+    con: duckdb.DuckDBPyConnection,
+    rows: list[tuple],
+) -> tuple[int, int]:
+    """Вставляет батч транзакций с дедупликацией по tx_hash. Возвращает (добавлено, пропущено)."""
+    before_cnt = next(iter(con.execute("SELECT COUNT(*) FROM transactions").fetchone()), 0)
+    con.executemany(
+        f"""
+        INSERT INTO transactions (tx_date, account_id, category_id, amount, note, tx_hash, note_embedding)
+        VALUES (?, ?, ?, ?, ?, ?, ?::{VEC_TYPE})
+        ON CONFLICT (tx_hash) DO NOTHING
+        """,
+        rows,
+    )
+    after_cnt = next(iter(con.execute("SELECT COUNT(*) FROM transactions").fetchone()), 0)
+    inserted = after_cnt - before_cnt
+    skipped = len(rows) - inserted
+    return inserted, skipped
 
 
 def top_up_goal(con: duckdb.DuckDBPyConnection, goal_id: int, delta: float) -> None:

@@ -3,22 +3,40 @@ from db.connection import get_connection
 from db.seed import seed_demo_data
 from ui.dashboard import render_dashboard
 from ui.input_form import render_input_section
+from ui.theme import inject_typewriter_css
 
-st.set_page_config(page_title="FinAnalytics", layout="wide")
+st.set_page_config(page_title="FIN // LEDGER", layout="wide")
+inject_typewriter_css()
 con = get_connection()
 
 with st.sidebar:
-    st.header("FinAnalytics")
-    page = st.radio("Раздел", ["📊 Аналитика и дашборд", "✍️ Ввод и настройки"])
+    st.markdown(
+        """
+        <div style="border: 1.5px solid #1F1E1B; background: #F7F4EB; padding: 12px; box-shadow: 3px 3px 0px #1F1E1B; margin-bottom: 14px;">
+            <div style="font-size: 22px; font-weight: bold; letter-spacing: 1px; color: #1F1E1B;">
+                FIN // LEDGER
+            </div>
+            <div style="font-size: 13px; color: #6E6A5F; margin-top: 4px; border-top: 1px dashed #6E6A5F; padding-top: 4px;">
+                ЛОКАЛЬНЫЙ ФИНАНСОВЫЙ РЕЕСТР
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    page = st.radio(
+        "НАВИГАЦИЯ",
+        [" Сводка и прогнозы", " Журнал и импорт"],
+        label_visibility="collapsed",
+    )
     st.divider()
-    if st.button("🎲 Сгенерировать демо-данные (6 мес.)"):
+    if st.button("[*] Заполнить демо-данные (6 мес.)"):
         added = seed_demo_data(con)
-        st.success(f"Добавлено {added} операций!")
+        st.success(f"Добавлено записей: {added}")
         st.rerun()
 
-if page == "📊 Аналитика и дашборд":
-    st.title("Финансовая аналитика")
+if page == " Сводка и прогнозы":
+    st.title("ФИНАНСОВЫЙ ОТЧЁТ // АНАЛИТИКА")
     render_dashboard(con)
 else:
-    st.title("Ввод операций и справочники")
+    st.title("ЖУРНАЛ ОПЕРАЦИЙ // ВВОД И ИМПОРТ")
     render_input_section(con)
