@@ -1,5 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
 .venv/
-__pychache__/
-*.duckdb
-*./duckdb.wal
-.env
+venv/
+.pytest_cache/
+
+# Локальные данные и выписки
+data/*.duckdb
+data/*.duckdb.wal
+data/*.csv
+data/*.xlsx
+
+# IDE и ОС
+.vscode/
+.idea/
+.DS_Store
