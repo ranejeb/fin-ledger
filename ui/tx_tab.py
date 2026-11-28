@@ -3,11 +3,12 @@ import duckdb
 import streamlit as st
 from db import queries
 from ml.categorizer import parse_quick_input, predict_category_id
+from ui.theme import render_ledger_table, render_receipt_stub
 
 
 def render_tx_tab(con: duckdb.DuckDBPyConnection, acc_map: dict[str, int]) -> None:
     quick_text = st.text_input(
-        "⚡ Быстрый ввод одной строкой (например: кофе 8.5 или зарплата 2500)",
+        "[>>] Быстрый ввод одной строкой (например: кофе 8.5 или зарплата 2500)",
         placeholder="Введите описание и сумму, нажмите Enter...",
     )
     parsed_amount, parsed_note = parse_quick_input(quick_text) if quick_text else (None, "")
@@ -49,17 +50,40 @@ def render_tx_tab(con: duckdb.DuckDBPyConnection, acc_map: dict[str, int]) -> No
             format="%.2f",
         )
         note = st.text_input("Комментарий", value=parsed_note)
-        submitted = st.form_submit_button("Сохранить операцию", type="primary")
+        submitted = st.form_submit_button("[+] Сохранить операцию", type="primary")
 
         if submitted:
             if not selected_cat or not selected_acc:
-                st.error("Сначала создайте хотя бы одну категорию и счёт.")
+                render_receipt_stub(
+                    title="ОШИБКА РЕЕСТРА",
+                    lines=["Сначала создайте хотя бы одну категорию и счёт."],
+                    status="WARN",
+                    position="inline",
+                )
             else:
                 queries.add_transaction(
                     con, tx_date, acc_map[selected_acc], cat_map[selected_cat], amount, note
                 )
-                st.success("Операция добавлена!")
+                st.session_state["last_receipt"] = {
+                    "title": "ОПЕРАЦИЯ ЗАФИКСИРОВАНА",
+                    "lines": [
+                        f"Дата: {tx_date.strftime('%d.%m.%Y')}",
+                        f"Категория: {selected_cat}",
+                        f"Счёт: {selected_acc}",
+                        f"Сумма: {amount:,.2f}",
+                    ],
+                    "status": "OK",
+                }
                 st.rerun()
 
-    st.subheader("Последние операции")
-    st.dataframe(queries.get_recent_transactions(con), hide_index=True, use_container_width=True)
+    st.subheader("Последние операции в реестре")
+    recent_df = queries.get_recent_transactions(con)
+    if recent_df.empty:
+        render_receipt_stub(
+            title="ЖУРНАЛ ПУСТ",
+            lines=["Записей об операциях пока нет."],
+            status="INFO",
+            position="inline",
+        )
+    else:
+        render_ledger_table(recent_df)

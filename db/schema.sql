@@ -65,3 +65,26 @@ INSERT OR IGNORE INTO categories (id, name, type, is_essential) VALUES
 ALTER TABLE transactions ADD COLUMN IF NOT EXISTS tx_hash VARCHAR;
 ALTER TABLE transactions ADD COLUMN IF NOT EXISTS note_embedding __VEC_TYPE__;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_hash ON transactions(tx_hash);
+
+-- Настройки расчётного периода (по умолчанию с 1-го числа)
+CREATE TABLE IF NOT EXISTS app_settings (
+    key VARCHAR PRIMARY KEY,
+    value VARCHAR NOT NULL
+);
+INSERT OR IGNORE INTO app_settings (key, value) VALUES ('billing_start_day', '1');
+
+-- Бюджетные конверты (группы категорий с переносом остатка / перерасхода)
+CREATE SEQUENCE IF NOT EXISTS seq_envelopes START 1;
+CREATE TABLE IF NOT EXISTS budget_envelopes (
+    id INTEGER PRIMARY KEY DEFAULT nextval('seq_envelopes'),
+    name VARCHAR NOT NULL UNIQUE,
+    monthly_limit DECIMAL(12, 2) NOT NULL CHECK (monthly_limit >= 0),
+    rollover_enabled BOOLEAN DEFAULT TRUE
+);
+
+-- Привязка нескольких категорий к одному конверту
+CREATE TABLE IF NOT EXISTS envelope_categories (
+    envelope_id INTEGER REFERENCES budget_envelopes(id),
+    category_id INTEGER REFERENCES categories(id),
+    PRIMARY KEY (envelope_id, category_id)
+);

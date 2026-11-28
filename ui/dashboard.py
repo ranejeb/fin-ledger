@@ -3,235 +3,293 @@ import duckdb
 import plotly.graph_objects as go
 import streamlit as st
 from analytics import metrics
-from ml.forecast import forecast_month_spend, simulate_goal_monte_carlo
-from ui.theme import PALETTE, style_figure
+from analytics.periods import (
+    evaluate_envelopes,
+    get_aggregated_cashflow,
+    get_billing_start_day,
+    get_period_bounds,
+)
+from ml.forecast import simulate_goal_monte_carlo
+from ui.theme import PALETTE, render_ledger_progress, render_receipt_stub, style_figure
 
 
 def render_dashboard(con: duckdb.DuckDBPyConnection) -> None:
     today = date.today()
-    summary_df = metrics.get_monthly_summary(con)
+    start_day = get_billing_start_day(con)
+    p_start, p_end = get_period_bounds(today, start_day)
 
+    summary_df = metrics.get_monthly_summary(con)
     if summary_df.empty:
-        st.info("База пуста. Добавьте операции или нажмите [*] в левой панели для генерации примера.")
+        render_receipt_stub(
+            title="РЕЕСТР ПУСТ // ОЖИДАНИЕ ДАННЫХ",
+            lines=[
+                "В базе пока нет ни одной транзакции.",
+                "1. Откройте [Журнал и импорт] для ввода",
+                "2. Или нажмите [*] Заполнить демо-данные слева.",
+            ],
+            status="INFO",
+            position="inline",
+        )
         return
 
-    cur_month_str = today.strftime("%Y-%m-01")
-    cur_row = summary_df[summary_df["month_start"].astype(str) == cur_month_str]
-    if not cur_row.empty:
-        inc = float(next(iter(cur_row["income"]), 0.0))
-        exp = float(next(iter(cur_row["expense"]), 0.0))
-        sav = float(next(iter(cur_row["net_savings"]), 0.0))
-        sr = float(next(iter(cur_row["savings_rate_pct"]), 0.0))
-    else:
-        inc = exp = sav = sr = 0.0
+    cur_kpi = con.execute(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN c.type = 'income' THEN t.amount ELSE 0 END), 0) AS inc,
+            COALESCE(SUM(CASE WHEN c.type = 'expense' THEN t.amount ELSE 0 END), 0) AS exp
+        FROM transactions t
+        JOIN categories c ON t.category_id = c.id
+        WHERE t.tx_date BETWEEN ? AND ?
+        """,
+        [p_start, p_end],
+    ).fetchone()
+    inc = float(cur_kpi[0]) if cur_kpi else 0.0
+    exp = float(cur_kpi[1]) if cur_kpi else 0.0
+    sav = inc - exp
+    sr = (sav * 100.0 / inc) if inc > 0 else 0.0
 
-    all_daily_df = metrics.get_all_months_cumulative_spend(con)
-    spend_fc = forecast_month_spend(all_daily_df, today)
+    st.caption(
+        f"ТЕКУЩИЙ РАСЧЁТНЫЙ ПЕРИОД: **{p_start.strftime('%d.%m.%Y')} — {p_end.strftime('%d.%m.%Y')}** "
+        f"(день начала: {start_day}-е число)"
+    )
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("ДОХОДЫ // МЕС.", f"{inc:,.2f}")
-    k2.metric(
-        "РАСХОДЫ // МЕС.",
-        f"{exp:,.2f}",
-        delta=f"Прогноз: {spend_fc['predicted_total']:,.0f}" if spend_fc else None,
-        delta_color="inverse",
-    )
-    k3.metric("ОСТАТОК (СБЕРЕЖЕНИЯ)", f"{sav:,.2f}")
-    k4.metric("НОРМА СБЕРЕЖЕНИЙ", f"{sr:.1f}%", help="Доля дохода, оставшаяся после всех расходов")
+    k1.metric("ДОХОДЫ (ПЕРИОД)", f"{inc:,.2f}")
+    k2.metric("РАСХОДЫ (ПЕРИОД)", f"{exp:,.2f}")
+    k3.metric("ЧИСТЫЙ ОСТАТОК", f"{sav:,.2f}")
+    k4.metric("НОРМА СБЕРЕЖЕНИЙ", f"{sr:.1f}%")
 
     st.divider()
 
-    # Блок 1: Печатная штрихованная диаграмма потоков и минималистичный рейтинг категорий
-    col1, col2 = st.columns([1.35, 1])
-    with col1:
-        st.subheader("01 // ДИНАМИКА ДОХОДОВ И РАСХОДОВ")
-        fig_cf = go.Figure()
-        fig_cf.add_bar(
-            x=summary_df["month_start"],
-            y=summary_df["income"],
-            name="Доходы",
-            marker=dict(
-                color=PALETTE["paper_dark"],
-                line=dict(color=PALETTE["green"], width=1.5),
-                pattern=dict(shape=".", fgcolor=PALETTE["green"], size=6),
-            ),
-        )
-        fig_cf.add_bar(
-            x=summary_df["month_start"],
-            y=summary_df["expense"],
-            name="Расходы",
-            marker=dict(
-                color=PALETTE["paper_dark"],
-                line=dict(color=PALETTE["red"], width=1.5),
-                pattern=dict(shape="/", fgcolor=PALETTE["red"], size=8),
-            ),
-        )
-        fig_cf.add_scatter(
-            x=summary_df["month_start"],
-            y=summary_df["net_savings"],
-            name="Чистый остаток",
-            mode="lines+markers",
-            line=dict(color=PALETTE["ink"], width=2),
-            marker=dict(size=7, symbol="diamond-open", line=dict(width=2, color=PALETTE["ink"])),
-        )
-        fig_cf.update_layout(barmode="group", bargap=0.25, xaxis_title="", yaxis_title="Сумма")
-        st.plotly_chart(style_figure(fig_cf, height=350), use_container_width=True)
+    # БЛОК 1: Наглядные печатные прогресс-бары по Бюджетам (конвертам) и Целям
+    b_col, g_col = st.columns(2)
+    with b_col:
+        st.subheader("01 // ИСПОЛНЕНИЕ БЮДЖЕТНЫХ КОНВЕРТОВ")
+        envelopes = evaluate_envelopes(con, today, start_day)
+        if envelopes:
+            for env in envelopes:
+                render_ledger_progress(
+                    title=env["name"],
+                    subtitle=f"Статьи: {env['categories_str']}",
+                    spent_or_current=env["spent"],
+                    limit_or_target=env["effective_limit"],
+                    is_budget=True,
+                    rollover_delta=env["rollover_delta"],
+                )
+        else:
+            render_receipt_stub(
+                title="КОНВЕРТЫ НЕ НАСТРОЕНЫ",
+                lines=[
+                    "Лимиты по группам категорий ещё не заданы.",
+                    "Перейдите во вкладку [%] БЮДЖЕТЫ для настройки.",
+                ],
+                status="INFO",
+                position="inline",
+            )
 
-    with col2:
-        st.subheader("02 // СТАТЬИ РАСХОДОВ (ТЕК. МЕС.)")
-        cat_spend = con.execute(
-            """
-            SELECT
-                c.name AS category,
-                c.is_essential,
-                SUM(t.amount) AS total
-            FROM transactions t
-            JOIN categories c ON t.category_id = c.id
-            WHERE c.type = 'expense' AND DATE_TRUNC('month', t.tx_date)::DATE = ?
-            GROUP BY 1, 2
-            ORDER BY total ASC
-            """,
-            [today.replace(day=1)],
+    with g_col:
+        st.subheader("02 // ПРОГРЕСС ФИНАНСОВЫХ ЦЕЛЕЙ")
+        goals_df = con.execute(
+            "SELECT id, name, target_amount, current_amount, deadline, priority FROM goals ORDER BY priority, id"
         ).df()
-
-        if not cat_spend.empty:
-            patterns = ["" if ess else "/" for ess in cat_spend["is_essential"]]
-            fills = [PALETTE["ink"] if ess else PALETTE["paper_dark"] for ess in cat_spend["is_essential"]]
-            fig_bar = go.Figure()
-            fig_bar.add_bar(
-                x=cat_spend["total"],
-                y=cat_spend["category"],
-                orientation="h",
-                marker=dict(
-                    color=fills,
-                    line=dict(color=PALETTE["ink"], width=1.2),
-                    pattern=dict(shape=patterns, fgcolor=PALETTE["ink"], size=6),
-                ),
-                text=cat_spend["total"].map(lambda v: f" {v:,.0f}"),
-                textposition="outside",
-                cliponaxis=False,
-            )
-            fig_bar.update_layout(xaxis_title="", yaxis_title="")
-            fig_bar.update_xaxes(showgrid=True, gridcolor=PALETTE["grid"], range=[0, cat_spend["total"].max() * 1.18])
-            fig_bar.update_yaxes(showgrid=False)
-            st.plotly_chart(style_figure(fig_bar, height=350), use_container_width=True)
-            st.caption("[■] Сплошная заливка — обязательные | [▨] Штриховка — необязательные")
+        if not goals_df.empty:
+            for _, g in goals_df.iterrows():
+                dead_str = f"Срок: {g['deadline']}" if g["deadline"] is not None else "Без жёсткого срока"
+                render_ledger_progress(
+                    title=f"[P{g['priority']}] {g['name']}",
+                    subtitle=dead_str,
+                    spent_or_current=float(g["current_amount"]),
+                    limit_or_target=float(g["target_amount"]),
+                    is_budget=False,
+                )
         else:
-            st.info("В текущем месяце расходов ещё не зафиксировано.")
+            render_receipt_stub(
+                title="ЦЕЛИ НЕ ЗАДАНЫ",
+                lines=[
+                    "Финансовые цели пока отсутствуют.",
+                    "Добавьте первую цель во вкладке [^] ЦЕЛИ.",
+                ],
+                status="INFO",
+                position="inline",
+            )
 
     st.divider()
 
-    # Блок 2: Линейные ML-прогнозы
-    st.subheader("03 // МОДЕЛИРОВАНИЕ И ПРОГНОЗ")
-    m_col1, m_col2 = st.columns(2)
+    # БЛОК 2: График потоков на всю ширину с выбором гранулярности
+    st.subheader("03 // ДИНАМИКА ДОХОДОВ И РАСХОДОВ ПО ПЕРИОДАМ")
+    gran_map = {
+        "По расчётным месяцам": "month",
+        "По кварталам": "quarter",
+        "По годам": "year",
+        "За всё время": "all",
+    }
+    sel_gran_label = st.radio(
+        "Период отчёта",
+        options=list(gran_map.keys()),
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+    cf_df = get_aggregated_cashflow(con, granularity=gran_map[sel_gran_label], start_day=start_day)
 
-    with m_col1:
-        st.markdown("**Прогноз расходов до конца месяца (Huber Regression)**")
-        if spend_fc:
-            cur_daily = all_daily_df[all_daily_df["month_start"].astype(str) == cur_month_str]
-            fig_fc = go.Figure()
-            fig_fc.add_scatter(
-                x=spend_fc["days"],
-                y=spend_fc["predicted_curve"],
-                name="Расчётная траектория",
-                mode="lines",
-                line=dict(color=PALETTE["red"], dash="dot", width=2),
-            )
-            if not cur_daily.empty:
-                fig_fc.add_scatter(
-                    x=cur_daily["day_of_month"],
-                    y=cur_daily["cumulative_spend"],
-                    name="Факт (накопительно)",
-                    mode="lines+markers",
-                    line=dict(color=PALETTE["ink"], width=2, shape="hv"),
-                    marker=dict(size=5, symbol="circle"),
-                )
-            fig_fc.update_layout(xaxis_title="День месяца", yaxis_title="Накопленный расход")
-            st.plotly_chart(style_figure(fig_fc, height=320), use_container_width=True)
-            st.caption(f"Ожидаемый итог к закрытию месяца: **{spend_fc['predicted_total']:,.2f}**")
-        else:
-            st.info("Для обучения модели требуется история минимум за 2 месяца.")
-
-    with m_col2:
-        st.markdown("**Достижение цели: веер сценариев (Монте-Карло)**")
-        goals_df = con.execute("SELECT id, name, target_amount, current_amount, deadline FROM goals").df()
-        if not goals_df.empty and len(summary_df) >= 2:
-            sel_goal_name = st.selectbox("Цель", options=goals_df["name"].tolist(), label_visibility="collapsed")
-            g_sub = goals_df[goals_df["name"] == sel_goal_name]
-            g_curr = float(next(iter(g_sub["current_amount"]), 0.0))
-            g_targ = float(next(iter(g_sub["target_amount"]), 0.0))
-            g_dead = next(iter(g_sub["deadline"]), None)
-
-            past_savings = summary_df[summary_df["month_start"].astype(str) != cur_month_str]["net_savings"].to_numpy(dtype=float)
-            if len(past_savings) < 2:
-                past_savings = summary_df["net_savings"].to_numpy(dtype=float)
-
-            mc = simulate_goal_monte_carlo(
-                monthly_savings=past_savings,
-                current_amount=g_curr,
-                target_amount=g_targ,
-                deadline=g_dead,
-                ref_date=today,
-            )
-
-            if mc and mc.get("already_reached"):
-                st.success("Цель выполнена.")
-            elif mc:
-                fig_mc = go.Figure()
-                fig_mc.add_scatter(
-                    x=mc["dates"],
-                    y=mc["p90"],
-                    name="90-й перцентиль",
-                    line=dict(color=PALETTE["ink_muted"], width=1, dash="dot"),
-                )
-                fig_mc.add_scatter(
-                    x=mc["dates"],
-                    y=mc["p10"],
-                    name="10-й перцентиль",
-                    fill="tonexty",
-                    fillcolor="rgba(31, 30, 27, 0.08)",
-                    line=dict(color=PALETTE["ink_muted"], width=1, dash="dot"),
-                )
-                fig_mc.add_scatter(
-                    x=mc["dates"],
-                    y=mc["p50"],
-                    name="Медианный прогноз",
-                    line=dict(color=PALETTE["ink"], width=2.5),
-                )
-                fig_mc.add_hline(
-                    y=g_targ,
-                    line_dash="dash",
-                    line_color=PALETTE["red"],
-                    annotation_text="Целевой порог",
-                )
-                fig_mc.update_layout(xaxis_title="", yaxis_title="Накопления")
-                st.plotly_chart(style_figure(fig_mc, height=285), use_container_width=True)
-
-                info_parts = [f"Темп: **{mc['mean_monthly_savings']:,.0f}/мес.**"]
-                if mc["median_months"]:
-                    info_parts.append(f"Срок: **~{mc['median_months']} мес.**")
-                if mc["prob_on_time"] is not None:
-                    info_parts.append(f"Вероятность в срок: **{mc['prob_on_time']}%**")
-                st.caption(" // ".join(info_parts))
-        else:
-            st.info("Задайте цель во вкладке [^] ЦЕЛИ и накопите историю за 2 месяца.")
+    fig_cf = go.Figure()
+    fig_cf.add_bar(
+        x=cf_df["period_label"],
+        y=cf_df["income"],
+        name="Доходы",
+        text=cf_df["income"].map(lambda v: f"{v:,.0f}"),
+        textposition="outside",
+        marker=dict(
+            color=PALETTE["paper_dark"],
+            line=dict(color=PALETTE["green"], width=1.5),
+            pattern=dict(shape=".", fgcolor=PALETTE["green"], size=6),
+        ),
+    )
+    fig_cf.add_bar(
+        x=cf_df["period_label"],
+        y=cf_df["expense"],
+        name="Расходы",
+        text=cf_df["expense"].map(lambda v: f"{v:,.0f}"),
+        textposition="outside",
+        marker=dict(
+            color=PALETTE["paper_dark"],
+            line=dict(color=PALETTE["red"], width=1.5),
+            pattern=dict(shape="/", fgcolor=PALETTE["red"], size=8),
+        ),
+    )
+    fig_cf.update_layout(barmode="group", bargap=0.28, xaxis_title="", yaxis_title="Сумма")
+    max_y = max(cf_df["income"].max(), cf_df["expense"].max()) * 1.18
+    fig_cf.update_yaxes(range=[0, max_y])
+    st.plotly_chart(style_figure(fig_cf, height=380), use_container_width=True)
+    st.subheader("04 // НАКОПИТЕЛЬНЫЙ КАПИТАЛ (ОБЩАЯ ДИНАМИКА)")
+    fig_w = go.Figure()
+    fig_w.add_scatter(
+        x=cf_df["period_label"],
+        y=cf_df["cumulative_wealth"],
+        name="Накопленный итог",
+        mode="lines+markers+text",
+        text=cf_df["cumulative_wealth"].map(lambda v: f"{v:,.0f}"),
+        textposition="top center",
+        fill="tozeroy",
+        fillcolor="rgba(43, 76, 126, 0.12)",
+        line=dict(color=PALETTE["blue"], width=2.5),
+        marker=dict(size=9, symbol="square", color=PALETTE["ink"]),
+    )
+    fig_w.update_layout(xaxis_title="", yaxis_title="Накопленный капитал")
+    st.plotly_chart(style_figure(fig_w, height=360), use_container_width=True)
 
     st.divider()
-    st.subheader("04 // РЕЕСТР ЛИМИТОВ И ДНЕВНОЙ ОСТАТОК (BURN RATE)")
-    burn_df = metrics.get_budget_burn_rate(con, today)
-    if not burn_df.empty:
-        st.dataframe(
-            burn_df,
-            column_config={
-                "Использовано %": st.column_config.ProgressColumn(
-                    "Использовано %",
-                    format="%.1f%%",
-                    min_value=0,
-                    max_value=100,
-                )
-            },
-            hide_index=True,
-            use_container_width=True,
+
+    st.subheader("05 // СТРУКТУРА РАСХОДОВ ЗА ТЕКУЩИЙ ПЕРИОД")
+    cat_spend = con.execute(
+        """
+        SELECT c.name AS category, c.is_essential, SUM(t.amount) AS total
+        FROM transactions t
+        JOIN categories c ON t.category_id = c.id
+        WHERE c.type = 'expense' AND t.tx_date BETWEEN ? AND ?
+        GROUP BY 1, 2
+        ORDER BY total ASC
+        """,
+        [p_start, p_end],
+    ).df()
+
+    if not cat_spend.empty:
+        patterns = ["" if ess else "/" for ess in cat_spend["is_essential"]]
+        fills = [PALETTE["ink"] if ess else PALETTE["paper_dark"] for ess in cat_spend["is_essential"]]
+        fig_bar = go.Figure()
+        fig_bar.add_bar(
+            x=cat_spend["total"],
+            y=cat_spend["category"],
+            orientation="h",
+            marker=dict(
+                color=fills,
+                line=dict(color=PALETTE["ink"], width=1.2),
+                pattern=dict(shape=patterns, fgcolor=PALETTE["ink"], size=6),
+            ),
+            text=cat_spend["total"].map(lambda v: f" {v:,.2f}"),
+            textposition="outside",
+            cliponaxis=False,
         )
+        fig_bar.update_xaxes(showgrid=True, gridcolor=PALETTE["grid"], range=[0, cat_spend["total"].max() * 1.18])
+        fig_bar.update_yaxes(showgrid=False)
+        st.plotly_chart(style_figure(fig_bar, height=max(320, len(cat_spend) * 44)), use_container_width=True)
+        st.caption("[■] Сплошная заливка — обязательные | [▨] Штриховка — необязательные")
     else:
-        st.caption("На текущий месяц лимиты не установлены.")
+        render_receipt_stub(
+            title="НЕТ РАСХОДОВ ЗА ПЕРИОД",
+            lines=["В текущем расчётном периоде траты не зафиксированы."],
+            status="INFO",
+            position="inline",
+        )
+
+    st.divider()
+
+    st.subheader("06 // ВЕЕР ВЕРОЯТНОСТЕЙ ДОСТИЖЕНИЯ ЦЕЛИ (МОНТЕ-КАРЛО)")
+    if not goals_df.empty and len(summary_df) >= 2:
+        sel_goal_name = st.selectbox("Выберите цель для моделирования", options=goals_df["name"].tolist())
+        g_sub = goals_df[goals_df["name"] == sel_goal_name]
+        g_curr = float(next(iter(g_sub["current_amount"]), 0.0))
+        g_targ = float(next(iter(g_sub["target_amount"]), 0.0))
+        g_dead = next(iter(g_sub["deadline"]), None)
+
+        past_savings = summary_df["net_savings"].to_numpy(dtype=float)
+        mc = simulate_goal_monte_carlo(
+            monthly_savings=past_savings,
+            current_amount=g_curr,
+            target_amount=g_targ,
+            deadline=g_dead,
+            ref_date=today,
+        )
+
+        if mc and mc.get("already_reached"):
+            render_receipt_stub(
+                title="ЦЕЛЬ ВЫПОЛНЕНА",
+                lines=[f"Цель «{sel_goal_name}» полностью закрыта."],
+                status="OK",
+                position="inline",
+            )
+        elif mc:
+            fig_mc = go.Figure()
+            fig_mc.add_scatter(
+                x=mc["dates"],
+                y=mc["p90"],
+                name="Оптимистичный (90%)",
+                line=dict(color=PALETTE["ink_muted"], width=1.4, dash="dot"),
+            )
+            fig_mc.add_scatter(
+                x=mc["dates"],
+                y=mc["p10"],
+                name="Пессимистичный (10%)",
+                fill="tonexty",
+                fillcolor="rgba(31, 30, 27, 0.10)",
+                line=dict(color=PALETTE["ink_muted"], width=1.4, dash="dot"),
+            )
+            fig_mc.add_scatter(
+                x=mc["dates"],
+                y=mc["p50"],
+                name="Базовый прогноз (медиана)",
+                line=dict(color=PALETTE["ink"], width=3),
+            )
+            fig_mc.add_hline(
+                y=g_targ,
+                line_dash="dash",
+                line_color=PALETTE["red"],
+                annotation_text="Целевой порог",
+            )
+            st.plotly_chart(style_figure(fig_mc, height=360), use_container_width=True)
+
+            info_parts = [f"Средний темп: **{mc['mean_monthly_savings']:,.0f}/мес.**"]
+            if mc["median_months"]:
+                info_parts.append(f"Срок: **~{mc['median_months']} мес.**")
+            if mc["prob_on_time"] is not None:
+                info_parts.append(f"Шанс успеть в срок: **{mc['prob_on_time']}%**")
+            st.caption(" // ".join(info_parts))
+    else:
+        render_receipt_stub(
+            title="ОЖИДАНИЕ ДАННЫХ ДЛЯ ПРОГНОЗА",
+            lines=[
+                "Задайте цель во вкладке [^] ЦЕЛИ",
+                "и накопите историю минимум за 2 месяца.",
+            ],
+            status="INFO",
+            position="inline",
+        )

@@ -3,7 +3,7 @@ from db.connection import get_connection
 from db.seed import seed_demo_data
 from ui.dashboard import render_dashboard
 from ui.input_form import render_input_section
-from ui.theme import inject_typewriter_css
+from ui.theme import inject_typewriter_css, render_receipt_stub
 
 st.set_page_config(page_title="FIN // LEDGER", layout="wide")
 inject_typewriter_css()
@@ -31,7 +31,15 @@ with st.sidebar:
     st.divider()
     if st.button("[*] Заполнить демо-данные (6 мес.)"):
         added = seed_demo_data(con)
-        st.success(f"Добавлено записей: {added}")
+        st.session_state["last_receipt"] = {
+            "title": "ДЕМО-РЕЕСТР СФОРМИРОВАН",
+            "lines": [
+                "Период: 6 месяцев истории",
+                f"Добавлено записей: {added}",
+                "Бюджеты и цели инициализированы.",
+            ],
+            "status": "OK",
+        }
         st.rerun()
 
 if page == " Сводка и прогнозы":
@@ -40,3 +48,12 @@ if page == " Сводка и прогнозы":
 else:
     st.title("ЖУРНАЛ ОПЕРАЦИЙ // ВВОД И ИМПОРТ")
     render_input_section(con)
+
+if "last_receipt" in st.session_state:
+    rc = st.session_state.pop("last_receipt")
+    render_receipt_stub(
+        rc["title"],
+        rc["lines"],
+        status=rc.get("status", "OK"),
+        position="toast",
+    )

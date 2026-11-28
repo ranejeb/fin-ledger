@@ -11,6 +11,7 @@ from ml.semantic_etl import (
     semantic_search_transactions,
     suggest_categories_semantic,
 )
+from ui.theme import render_ledger_table, render_receipt_stub
 
 RU_MONTHS = {
     "января": "01",
@@ -99,8 +100,6 @@ def extract_number(raw_val) -> float | None:
         s = "-" + s[1:-1]
     match = re.search(r"[-+]?\d+(?:\.\d+)?", s)
     return float(match.group(0)) if match else None
-
-
 def render_import_tab(con: duckdb.DuckDBPyConnection, acc_map: dict[str, int]) -> None:
     st.subheader("[->] ИМПОРТ БАНКОВСКИХ ВЫПИСОК (CSV / XLSX)")
     uploaded = st.file_uploader("Выберите файл выписки", type=["csv", "xlsx"])
@@ -108,7 +107,7 @@ def render_import_tab(con: duckdb.DuckDBPyConnection, acc_map: dict[str, int]) -
     if uploaded is not None:
         raw_df = load_bank_file(uploaded)
         st.caption(f"Загружено строк: {len(raw_df)}. Предпросмотр (первые 5 строк):")
-        st.dataframe(raw_df.head(5), hide_index=True, use_container_width=True)
+        render_ledger_table(raw_df.head(5), max_rows=5)
 
         cols = list(raw_df.columns)
         m1, m2, m3, m4, m5 = st.columns(5)
@@ -177,8 +176,15 @@ def render_import_tab(con: duckdb.DuckDBPyConnection, acc_map: dict[str, int]) -
                     non_empty_amt = raw_df[col_amount].dropna().tolist()
                     sample_dt = next(iter(non_empty_dt), "пусто")
                     sample_amt = next(iter(non_empty_amt), "пусто")
-                    st.warning(
-                        f"Не удалось распознать строки. Пример в дате: `{sample_dt}`, в сумме: `{sample_amt}`."
+                    render_receipt_stub(
+                        title="ОШИБКА ПАРСИНГА ВЫПИСКИ",
+                        lines=[
+                            "Не найдены валидные дата или сумма.",
+                            f"Пример даты: {sample_dt}",
+                            f"Пример суммы: {sample_amt}",
+                        ],
+                        status="WARN",
+                        position="inline",
                     )
                 else:
                     prep_df = pd.DataFrame(parsed_rows)
@@ -211,7 +217,7 @@ def render_import_tab(con: duckdb.DuckDBPyConnection, acc_map: dict[str, int]) -
                     .agg(Операций=("Сумма", "count"), Сумма=("Сумма", "sum"))
                     .sort_values("Операций", ascending=False)
                 )
-                st.dataframe(mapping_summary, hide_index=True, use_container_width=True)
+                render_ledger_table(mapping_summary, max_rows=100)
 
                 st.caption("Не нашли нужную категорию в базе? Создайте её здесь и назначьте ниже:")
                 qc1, qc2, qc3, qc4 = st.columns([2, 1.2, 1.3, 1])
@@ -233,25 +239,44 @@ def render_import_tab(con: duckdb.DuckDBPyConnection, acc_map: dict[str, int]) -
                     if new_cat_name.strip():
                         try:
                             queries.add_category(con, new_cat_name, new_cat_type, new_cat_ess)
-                            st.success(f"Категория «{new_cat_name}» добавлена в БД!")
+                            st.session_state["last_receipt"] = {
+                                "title": "КАТЕГОРИЯ ДОБАВЛЕНА",
+                                "lines": [f"Название: {new_cat_name.strip()}"],
+                                "status": "OK",
+                            }
                             st.rerun()
                         except duckdb.ConstraintException:
-                            st.warning("Такая категория уже есть.")
+                            render_receipt_stub(
+                                title="ДУБЛИКАТ КАТЕГОРИИ",
+                                lines=[f"Категория «{new_cat_name.strip()}» уже есть."],
+                                status="WARN",
+                                position="inline",
+                            )
 
-            st.markdown("**Детальный реестр перед записью (можно менять «Категория в БД» в каждой строке):**")
+            st.markdown("**Детальный реестр перед записью (чёткий расчётный лист):**")
             all_cats_df = queries.get_categories(con)
             cat_name_to_id = dict(zip(all_cats_df["name"], all_cats_df["id"]))
 
-            edited_df = st.data_editor(
-                preview_df,
-                column_config={
-                    "Категория в БД": st.column_config.SelectboxColumn(
-                        "Категория в БД", options=list(cat_name_to_id.keys()), required=True
-                    )
-                },
-                hide_index=True,
-                use_container_width=True,
-            )
+            with st.expander("[~] Поправить категорию для отдельных строк или целой группы", expanded=False):
+                ec1, ec2, ec3 = st.columns([1.5, 1.5, 1])
+                row_options = [
+                    f"#{i + 1} | {r['Дата']} | {r['Сумма']} | {r['Описание'][:28]}"
+                    for i, r in preview_df.iterrows()
+                ]
+                sel_row_label = ec1.selectbox("Выберите строку реестра", options=row_options, key="edit_row_sel")
+                new_row_cat = ec2.selectbox(
+                    "Назначить категорию в БД", options=list(cat_name_to_id.keys()), key="edit_cat_sel"
+                )
+                if ec3.button("[+] Применить к строке"):
+                    row_idx = row_options.index(sel_row_label)
+                    preview_df.at[row_idx, "Категория в БД"] = new_row_cat
+                    st.session_state["import_preview_df"] = preview_df
+                    st.rerun()
+
+            display_df = preview_df.copy()
+            display_df.insert(0, "№", range(1, len(display_df) + 1))
+            render_ledger_table(display_df, max_rows=200)
+            edited_df = preview_df
 
             if st.button("[+] Записать в базу данных", type="primary"):
                 with st.spinner("Векторизация и сохранение с дедупликацией..."):
@@ -260,17 +285,32 @@ def render_import_tab(con: duckdb.DuckDBPyConnection, acc_map: dict[str, int]) -
                     vecs = embed_texts(notes_list, is_query=False)
 
                     batch = []
+                    seen_counts: dict[str, int] = {}
                     for idx, row in edited_df.iterrows():
                         cat_id = cat_name_to_id.get(row["Категория в БД"])
                         if not cat_id:
                             continue
                         dt_str, amt, nt = str(row["Дата"]), float(row["Сумма"]), str(row["Описание"])
-                        h = compute_tx_hash(acc_id, dt_str, amt, nt)
+                        base_key = f"{acc_id}|{dt_str}|{amt:.2f}|{nt.lower().strip()}"
+                        occ = seen_counts.get(base_key, 0) + 1
+                        seen_counts[base_key] = occ
+
+                        h = compute_tx_hash(acc_id, dt_str, amt, f"{nt}#{occ}")
                         batch.append((row["Дата"], acc_id, cat_id, amt, nt, h, vecs[idx]))
 
                     inserted, skipped = queries.bulk_insert_transactions(con, batch)
                     del st.session_state["import_preview_df"]
-                    st.success(f"Импорт завершён // Добавлено: {inserted}, пропущено дубликатов: {skipped}.")
+                    st.session_state["last_receipt"] = {
+                        "title": "ВЫПИСКА ЗАГРУЖЕНА В РЕЕСТР",
+                        "lines": [
+                            f"Файл: {uploaded.name}",
+                            f"Счёт: {target_acc}",
+                            f"Записано операций: {inserted}",
+                            f"Отсечено дубликатов: {skipped}",
+                        ],
+                        "status": "OK",
+                    }
+                    st.rerun()
 
     st.divider()
     st.subheader("[?] СЕМАНТИЧЕСКИЙ ПОИСК ПО ИСТОРИИ (ONNX + DUCKDB)")
@@ -282,6 +322,11 @@ def render_import_tab(con: duckdb.DuckDBPyConnection, acc_map: dict[str, int]) -
         with st.spinner("Поиск по векторам в DuckDB..."):
             res_df = semantic_search_transactions(con, q_text.strip(), top_k=15)
         if res_df.empty:
-            st.info("Векторных записей пока нет. Импортируйте выписку для заполнения индекса.")
+            render_receipt_stub(
+                title="ИНДЕКС ПОИСКА ПУСТ",
+                lines=["Векторных записей пока нет.", "Импортируйте выписку для заполнения."],
+                status="INFO",
+                position="inline",
+            )
         else:
-            st.dataframe(res_df, hide_index=True, use_container_width=True)
+            render_ledger_table(res_df, max_rows=15)
