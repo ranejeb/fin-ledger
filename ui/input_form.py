@@ -8,27 +8,26 @@ from ui.tx_tab import render_tx_tab
 
 
 def render_input_section(con: duckdb.DuckDBPyConnection) -> None:
-    accounts_df = queries.get_accounts(con)
-    acc_map = dict(zip(accounts_df["name"], accounts_df["id"]))
+    accs_df = queries.get_accounts(con)
+    acc_map = dict(zip(accs_df["name"], accs_df["id"]))
 
-    tab_tx, tab_import, tab_cats, tab_budgets, tab_goals = st.tabs(
+    tab_tx, tab_imp, tab_bud, tab_goal, tab_cfg = st.tabs(
         [
-            "[+] ОПЕРАЦИЯ",
-            "[->] ИМПОРТ И ПОИСК",
-            "[=] КАТЕГОРИИ И СЧЕТА",
-            "[%] БЮДЖЕТЫ",
-            "[^] ЦЕЛИ",
+            "01 // ОПЕРАЦИИ",
+            "02 // ИМПОРТ И ПОИСК",
+            "03 // БЮДЖЕТЫ",
+            "04 // ЦЕЛИ",
+            "05 // СПРАВОЧНИКИ",
         ]
     )
 
-
     with tab_tx:
         render_tx_tab(con, acc_map)
-    with tab_import:
+    with tab_imp:
         render_import_tab(con, acc_map)
-    with tab_cats:
-        render_settings_tab(con)
-    with tab_budgets:
+    with tab_bud:
         render_budgets_tab(con)
-    with tab_goals:
+    with tab_goal:
         render_goals_tab(con)
+    with tab_cfg:
+        render_settings_tab(con)

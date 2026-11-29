@@ -1,4 +1,5 @@
 from datetime import datetime
+import html
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -20,7 +21,7 @@ def inject_typewriter_css() -> None:
     """Единый стиль печатной машинки: штампы, инпуты-бланки, переключатели и анимации."""
     st.markdown(
         """
-        <style>
+         <style>
         @keyframes blink-caret {
             0%, 100% { opacity: 1; }
             50% { opacity: 0; }
@@ -96,6 +97,9 @@ def inject_typewriter_css() -> None:
             box-shadow: 1px 1px 0px #B83A2D !important;
             border-color: #B83A2D !important;
         }
+        [data-testid="stMetricValue"] {
+            font-size: 24px !important;
+        }
 
         /* 4. Кнопки */
         [data-testid="stButton"] button, [data-testid="stFormSubmitButton"] button {
@@ -119,18 +123,7 @@ def inject_typewriter_css() -> None:
             font-weight: bold;
         }
 
-        /* 5. Вкладки и разделители */
-        button[role="tab"] {
-            transition: transform 0.15s ease, color 0.15s ease !important;
-        }
-        button[role="tab"]:hover {
-            transform: translateY(-2px) !important;
-            color: #B83A2D !important;
-        }
-        button[role="tab"]:hover p::after {
-            content: " ↵";
-            color: #B83A2D;
-        }
+        /* 5. Разделители */
         [data-testid="stDataEditor"] {
             border: 1px solid #1F1E1B !important;
         }
@@ -156,7 +149,6 @@ def inject_typewriter_css() -> None:
             color: #1F1E1B !important;
         }
 
-        /* Делаем все внутренние слои BaseWeb прозрачными, чтобы не перекрывали фон и рамку */
         [data-testid="stTextInputRootElement"] div,
         [data-testid="stNumberInputContainer"] div,
         [data-testid="stSelectbox"] [data-baseweb="select"] > div,
@@ -166,7 +158,6 @@ def inject_typewriter_css() -> None:
             box-shadow: none !important;
         }
 
-        /* Кнопки +/- у числовых полей (stNumberInput) */
         [data-testid="stNumberInputContainer"] button {
             background-color: #EDE8D9 !important;
             border-left: 1px solid #1F1E1B !important;
@@ -178,7 +169,6 @@ def inject_typewriter_css() -> None:
             color: #FAF8F2 !important;
         }
 
-        /* Эффект «красной ленты» при клике в любое поле */
         [data-testid="stAppViewContainer"] [data-testid="stTextInputRootElement"]:focus-within,
         [data-testid="stAppViewContainer"] [data-testid="stNumberInputContainer"]:focus-within,
         [data-testid="stAppViewContainer"] [data-testid="stSelectbox"] > div > div:focus-within,
@@ -188,7 +178,6 @@ def inject_typewriter_css() -> None:
             box-shadow: 3px 3px 0px #B83A2D !important;
         }
 
-        /* Шрифт внутри инпутов и выпадающих списков */
         [data-testid="stAppViewContainer"] input,
         [data-testid="stAppViewContainer"] [data-baseweb="select"] span,
         ul[role="listbox"] li {
@@ -197,18 +186,7 @@ def inject_typewriter_css() -> None:
             font-weight: 600 !important;
         }
 
-        /* Выпадающий список при раскрытии */
-        ul[role="listbox"] {
-            background-color: #FAF8F2 !important;
-            border: 1.5px solid #1F1E1B !important;
-            border-radius: 0px !important;
-            box-shadow: 4px 4px 0px #1F1E1B !important;
-        }
-        ul[role="listbox"] li:hover {
-            background-color: #EDE8D9 !important;
-            color: #B83A2D !important;
-        }
-        /* Раскрывающийся поповер (выпадающее меню и календарь в корне body) */
+        /* Раскрывающийся поповер (выпадающее меню и календарь) */
         [data-baseweb="popover"],
         [data-baseweb="popover"] > div,
         [data-baseweb="menu"],
@@ -236,6 +214,62 @@ def inject_typewriter_css() -> None:
             font-weight: bold !important;
         }
 
+        /* 7. Вкладки (st.tabs) -> Физически вырезанные зубчатые корешки через clip-path */
+        [data-baseweb="tab-list"] {
+            gap: 8px !important;
+            border-bottom: 1.5px solid #1F1E1B !important;
+            padding-top: 8px !important;
+            margin-bottom: 14px !important;
+            background: transparent !important;
+        }
+        [data-baseweb="tab-highlight"],
+        [data-baseweb="tab-border"] {
+            display: none !important;
+        }
+        button[role="tab"] {
+            background-color: #EDE8D9 !important;
+            border: 1px solid #1F1E1B !important;
+            border-top: 3px solid #1F1E1B !important;
+            border-bottom: none !important;
+            border-radius: 0px !important;
+            padding: 12px 16px 8px 16px !important;
+            margin-bottom: -1px !important;
+            /* Вырезаем физические зубцы оторванного края сверху */
+            clip-path: polygon(
+                0% 6px, 5% 0%, 10% 6px, 15% 0%, 20% 6px, 25% 0%, 30% 6px, 35% 0%, 40% 6px, 45% 0%, 50% 6px,
+                55% 0%, 60% 6px, 65% 0%, 70% 6px, 75% 0%, 80% 6px, 85% 0%, 90% 6px, 95% 0%, 100% 6px,
+                100% 100%, 0% 100%
+            ) !important;
+            transition: transform 0.14s ease, background-color 0.14s ease !important;
+        }
+        button[role="tab"] > div {
+            background: transparent !important;
+        }
+        button[role="tab"] p {
+            font-family: 'Courier New', monospace !important;
+            font-size: 14px !important;
+            font-weight: bold !important;
+            color: #4A473E !important;
+            margin: 0 !important;
+        }
+        button[role="tab"]:hover {
+            transform: translateY(-3px) !important;
+            background-color: #FAF8F2 !important;
+            border-top-color: #B83A2D !important;
+        }
+        button[role="tab"]:hover p {
+            color: #B83A2D !important;
+        }
+        /* Активная вкладка: бумага #FAF8F2 с красным зубчатым краем сверху */
+        button[role="tab"][aria-selected="true"] {
+            background-color: #FAF8F2 !important;
+            border-color: #B83A2D !important;
+            border-top: 4px solid #B83A2D !important;
+            transform: translateY(-3px) !important;
+        }
+        button[role="tab"][aria-selected="true"] p {
+            color: #B83A2D !important;
+        }
 
         </style>
         """,
@@ -349,8 +383,9 @@ def render_receipt_stub(
     """Отрисовывает стилизованный отрывной корешок кассового чека с перфорацией."""
     now_str = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
     accent = "#2E6F40" if status == "OK" else "#B83A2D"
+    safe_title = html.escape(str(title))
     rows_html = "".join(
-        f"<div style='display:flex; justify-content:space-between; margin: 3px 0;'><span>{line}</span></div>"
+        f"<div style='display:flex; justify-content:space-between; margin: 3px 0;'><span>{html.escape(str(line))}</span></div>"
         for line in lines
     )
 
@@ -405,7 +440,7 @@ def render_receipt_stub(
                     <span>{now_str}</span>
                 </div>
                 <div style="font-weight:bold; font-size:14px; color:{accent}; margin-bottom:6px;">
-                    *** {title} ***
+                    *** {safe_title} ***
                 </div>
                 <div style="font-size:12.5px; line-height:1.4;">
                     {rows_html}
@@ -421,13 +456,13 @@ def render_receipt_stub(
 
 
 def render_ledger_table(df: pd.DataFrame, max_rows: int = 50) -> None:
-    """Отрисовывает чёткую печатную таблицу в стиле бухгалтерского расчётника (без мыла Canvas)."""
+    """Отрисовывает чёткую печатную таблицу в стиле бухгалтерского расчётника (с защитой XSS)."""
     if df.empty:
         return
     view_df = df.head(max_rows)
     headers_html = "".join(
         f"<th style='border-bottom: 2px solid #1F1E1B; border-right: 1px dashed #6E6A5F; "
-        f"padding: 8px 10px; text-align: left; background: #EDE8D9; font-weight: bold;'>{col}</th>"
+        f"padding: 8px 10px; text-align: left; background: #EDE8D9; font-weight: bold;'>{html.escape(str(col))}</th>"
         for col in view_df.columns
     )
     rows_html = ""
@@ -435,7 +470,7 @@ def render_ledger_table(df: pd.DataFrame, max_rows: int = 50) -> None:
         bg = "#FAF8F2" if idx % 2 == 0 else "#F3EFE4"
         cells = "".join(
             f"<td style='border-bottom: 1px dashed #B8B2A4; border-right: 1px dashed #D6CFC0; "
-            f"padding: 6px 10px; white-space: nowrap;'>{val}</td>"
+            f"padding: 6px 10px; white-space: nowrap;'>{html.escape(str(val))}</td>"
             for val in row
         )
         rows_html += f"<tr style='background: {bg};'>{cells}</tr>"

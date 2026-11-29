@@ -6,9 +6,13 @@ from analytics import metrics
 from analytics.periods import (
     evaluate_envelopes,
     get_aggregated_cashflow,
+    get_available_periods,
     get_billing_start_day,
-    get_period_bounds,
+    get_period_category_spend,
+    get_period_kpis,
+    get_cumulative_account_balance,
 )
+from db import queries
 from ml.forecast import simulate_goal_monte_carlo
 from ui.theme import PALETTE, render_ledger_progress, render_receipt_stub, style_figure
 
@@ -16,7 +20,6 @@ from ui.theme import PALETTE, render_ledger_progress, render_receipt_stub, style
 def render_dashboard(con: duckdb.DuckDBPyConnection) -> None:
     today = date.today()
     start_day = get_billing_start_day(con)
-    p_start, p_end = get_period_bounds(today, start_day)
 
     summary_df = metrics.get_monthly_summary(con)
     if summary_df.empty:
@@ -32,32 +35,51 @@ def render_dashboard(con: duckdb.DuckDBPyConnection) -> None:
         )
         return
 
-    cur_kpi = con.execute(
-        """
-        SELECT
-            COALESCE(SUM(CASE WHEN c.type = 'income' THEN t.amount ELSE 0 END), 0) AS inc,
-            COALESCE(SUM(CASE WHEN c.type = 'expense' THEN t.amount ELSE 0 END), 0) AS exp
-        FROM transactions t
-        JOIN categories c ON t.category_id = c.id
-        WHERE t.tx_date BETWEEN ? AND ?
-        """,
-        [p_start, p_end],
-    ).fetchone()
-    inc = float(cur_kpi[0]) if cur_kpi else 0.0
-    exp = float(cur_kpi[1]) if cur_kpi else 0.0
+    # Панель фильтров дашборда: выбор расчётного периода и счёта
+    periods = get_available_periods(con, start_day)
+    period_labels = [lbl for _, _, lbl in periods]
+
+    accs_df = queries.get_accounts(con)
+    acc_options: dict[str, int | None] = {"Все счета (сводно)": None}
+    for _, r in accs_df.iterrows():
+        acc_options[f"{r['name']} ({r['currency']})"] = int(r["id"])
+
+    f1, f2 = st.columns([1.4, 1])
+    sel_period_label = f1.selectbox("Расчётный период", options=period_labels, index=0)
+    sel_acc_label = f2.selectbox("Фильтр по счёту", options=list(acc_options.keys()), index=0)
+
+    p_start, p_end, _ = periods[period_labels.index(sel_period_label)]
+    sel_acc_id = acc_options[sel_acc_label]
+
+    inc, exp, currencies = get_period_kpis(con, p_start, p_end, account_id=sel_acc_id)
     sav = inc - exp
     sr = (sav * 100.0 / inc) if inc > 0 else 0.0
+    total_bal = get_cumulative_account_balance(con, p_end, account_id=sel_acc_id)
 
-    st.caption(
-        f"ТЕКУЩИЙ РАСЧЁТНЫЙ ПЕРИОД: **{p_start.strftime('%d.%m.%Y')} — {p_end.strftime('%d.%m.%Y')}** "
-        f"(день начала: {start_day}-е число)"
+    single_curr = next(iter(currencies), "")
+    curr_tag = f" // {single_curr}" if len(currencies) == 1 and single_curr else ""
+
+    if sel_acc_id is None and len(currencies) > 1:
+        render_receipt_stub(
+            title="ВНИМАНИЕ // СМЕШАННЫЕ ВАЛЮТЫ",
+            lines=[
+                f"В выборке счета в разных валютах: {', '.join(currencies)}.",
+                "Выберите конкретный счёт в фильтре выше для точного расчёта.",
+            ],
+            status="WARN",
+            position="inline",
+        )
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric(f"ДОХОДЫ{curr_tag}", f"{inc:,.2f}")
+    k2.metric(f"РАСХОДЫ{curr_tag}", f"{exp:,.2f}")
+    k3.metric(f"ОСТАТОК (ПЕРИОД){curr_tag}", f"{sav:,.2f}")
+    k4.metric(
+        f"БАЛАНС СЧЕТОВ{curr_tag}",
+        f"{total_bal:,.2f}",
+        help="Начальный остаток + все доходы - все расходы по конец выбранного периода",
     )
-
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("ДОХОДЫ (ПЕРИОД)", f"{inc:,.2f}")
-    k2.metric("РАСХОДЫ (ПЕРИОД)", f"{exp:,.2f}")
-    k3.metric("ЧИСТЫЙ ОСТАТОК", f"{sav:,.2f}")
-    k4.metric("НОРМА СБЕРЕЖЕНИЙ", f"{sr:.1f}%")
+    k5.metric("НОРМА СБЕРЕЖЕНИЙ", f"{sr:.1f}%")
 
     st.divider()
 
@@ -65,7 +87,7 @@ def render_dashboard(con: duckdb.DuckDBPyConnection) -> None:
     b_col, g_col = st.columns(2)
     with b_col:
         st.subheader("01 // ИСПОЛНЕНИЕ БЮДЖЕТНЫХ КОНВЕРТОВ")
-        envelopes = evaluate_envelopes(con, today, start_day)
+        envelopes = evaluate_envelopes(con, p_start, start_day)
         if envelopes:
             for env in envelopes:
                 render_ledger_progress(
@@ -89,9 +111,7 @@ def render_dashboard(con: duckdb.DuckDBPyConnection) -> None:
 
     with g_col:
         st.subheader("02 // ПРОГРЕСС ФИНАНСОВЫХ ЦЕЛЕЙ")
-        goals_df = con.execute(
-            "SELECT id, name, target_amount, current_amount, deadline, priority FROM goals ORDER BY priority, id"
-        ).df()
+        goals_df = queries.get_goals(con)
         if not goals_df.empty:
             for _, g in goals_df.iterrows():
                 dead_str = f"Срок: {g['deadline']}" if g["deadline"] is not None else "Без жёсткого срока"
@@ -129,7 +149,9 @@ def render_dashboard(con: duckdb.DuckDBPyConnection) -> None:
         horizontal=True,
         label_visibility="collapsed",
     )
-    cf_df = get_aggregated_cashflow(con, granularity=gran_map[sel_gran_label], start_day=start_day)
+    cf_df = get_aggregated_cashflow(
+        con, granularity=gran_map[sel_gran_label], start_day=start_day, account_id=sel_acc_id
+    )
 
     fig_cf = go.Figure()
     fig_cf.add_bar(
@@ -159,7 +181,7 @@ def render_dashboard(con: duckdb.DuckDBPyConnection) -> None:
     fig_cf.update_layout(barmode="group", bargap=0.28, xaxis_title="", yaxis_title="Сумма")
     max_y = max(cf_df["income"].max(), cf_df["expense"].max()) * 1.18
     fig_cf.update_yaxes(range=[0, max_y])
-    st.plotly_chart(style_figure(fig_cf, height=380), use_container_width=True)
+    st.plotly_chart(style_figure(fig_cf, height=380), width="stretch")
     st.subheader("04 // НАКОПИТЕЛЬНЫЙ КАПИТАЛ (ОБЩАЯ ДИНАМИКА)")
     fig_w = go.Figure()
     fig_w.add_scatter(
@@ -175,22 +197,12 @@ def render_dashboard(con: duckdb.DuckDBPyConnection) -> None:
         marker=dict(size=9, symbol="square", color=PALETTE["ink"]),
     )
     fig_w.update_layout(xaxis_title="", yaxis_title="Накопленный капитал")
-    st.plotly_chart(style_figure(fig_w, height=360), use_container_width=True)
+    st.plotly_chart(style_figure(fig_w, height=360), width="stretch")
 
     st.divider()
 
-    st.subheader("05 // СТРУКТУРА РАСХОДОВ ЗА ТЕКУЩИЙ ПЕРИОД")
-    cat_spend = con.execute(
-        """
-        SELECT c.name AS category, c.is_essential, SUM(t.amount) AS total
-        FROM transactions t
-        JOIN categories c ON t.category_id = c.id
-        WHERE c.type = 'expense' AND t.tx_date BETWEEN ? AND ?
-        GROUP BY 1, 2
-        ORDER BY total ASC
-        """,
-        [p_start, p_end],
-    ).df()
+    st.subheader("05 // СТРУКТУРА РАСХОДОВ ЗА ВЫБРАННЫЙ ПЕРИОД")
+    cat_spend = get_period_category_spend(con, p_start, p_end, account_id=sel_acc_id)
 
     if not cat_spend.empty:
         patterns = ["" if ess else "/" for ess in cat_spend["is_essential"]]
@@ -211,12 +223,12 @@ def render_dashboard(con: duckdb.DuckDBPyConnection) -> None:
         )
         fig_bar.update_xaxes(showgrid=True, gridcolor=PALETTE["grid"], range=[0, cat_spend["total"].max() * 1.18])
         fig_bar.update_yaxes(showgrid=False)
-        st.plotly_chart(style_figure(fig_bar, height=max(320, len(cat_spend) * 44)), use_container_width=True)
+        st.plotly_chart(style_figure(fig_bar, height=max(320, len(cat_spend) * 44)), width="stretch")
         st.caption("[■] Сплошная заливка — обязательные | [▨] Штриховка — необязательные")
     else:
         render_receipt_stub(
             title="НЕТ РАСХОДОВ ЗА ПЕРИОД",
-            lines=["В текущем расчётном периоде траты не зафиксированы."],
+            lines=["В выбранном расчётном периоде траты не зафиксированы."],
             status="INFO",
             position="inline",
         )
@@ -275,7 +287,7 @@ def render_dashboard(con: duckdb.DuckDBPyConnection) -> None:
                 line_color=PALETTE["red"],
                 annotation_text="Целевой порог",
             )
-            st.plotly_chart(style_figure(fig_mc, height=360), use_container_width=True)
+            st.plotly_chart(style_figure(fig_mc, height=360), width="stretch")
 
             info_parts = [f"Средний темп: **{mc['mean_monthly_savings']:,.0f}/мес.**"]
             if mc["median_months"]:

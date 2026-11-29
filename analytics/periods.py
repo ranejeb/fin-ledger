@@ -47,20 +47,22 @@ def get_period_bounds(ref_date: date, start_day: int = 1) -> tuple[date, date]:
 
 def get_aggregated_cashflow(
     con: duckdb.DuckDBPyConnection,
-    granularity: str = "month",  # 'month' | 'quarter' | 'year' | 'all'
+    granularity: str = "month",
     start_day: int = 1,
+    account_id: int | None = None,
 ) -> pd.DataFrame:
     """Агрегирует доходы, расходы, сбережения и накопительный итог по выбранной гранулярности."""
+    acc_where = "WHERE t.account_id = ?" if account_id is not None else ""
+    params = [account_id] if account_id is not None else []
     df = con.execute(
-        """
-        SELECT
-            t.tx_date,
-            c.type AS tx_type,
-            t.amount
+        f"""
+        SELECT t.tx_date, c.type AS tx_type, t.amount
         FROM transactions t
         JOIN categories c ON t.category_id = c.id
+        {acc_where}
         ORDER BY t.tx_date
-        """
+        """,
+        params,
     ).df()
 
     if df.empty:
@@ -76,7 +78,6 @@ def get_aggregated_cashflow(
         if granularity == "quarter":
             q = (d.month - 1) // 3 + 1
             return f"{d.year}-Q{q}"
-        # Расчётный месяц
         p_start, _ = get_period_bounds(d, start_day)
         return p_start.strftime("%Y-%m") if start_day == 1 else f"с {p_start.strftime('%d.%m.%y')}"
 
@@ -110,7 +111,6 @@ def get_aggregated_cashflow(
     grouped["net_savings"] = grouped["income"] - grouped["expense"]
     grouped["cumulative_wealth"] = grouped["net_savings"].cumsum()
     return grouped
-
 
 def evaluate_envelopes(con: duckdb.DuckDBPyConnection, ref_date: date, start_day: int = 1) -> list[dict]:
     """
@@ -195,3 +195,106 @@ def evaluate_envelopes(con: duckdb.DuckDBPyConnection, ref_date: date, start_day
         )
 
     return results
+
+def get_available_periods(con: duckdb.DuckDBPyConnection, start_day: int = 1) -> list[tuple[date, date, str]]:
+    """Возвращает список (p_start, p_end, label) всех расчётных периодов, где есть операции, плюс текущий."""
+    today = date.today()
+    cur_start, cur_end = get_period_bounds(today, start_day)
+    periods_map: dict[date, tuple[date, date, str]] = {
+        cur_start: (cur_start, cur_end, f"{cur_start.strftime('%d.%m.%Y')} — {cur_end.strftime('%d.%m.%Y')} (Текущий)")
+    }
+
+    dates_df = con.execute("SELECT DISTINCT tx_date FROM transactions ORDER BY tx_date DESC").df()
+    if not dates_df.empty:
+        for d in pd.to_datetime(dates_df["tx_date"]).dt.date:
+            ps, pe = get_period_bounds(d, start_day)
+            if ps not in periods_map:
+                periods_map[ps] = (ps, pe, f"{ps.strftime('%d.%m.%Y')} — {pe.strftime('%d.%m.%Y')}")
+
+    return [periods_map[k] for k in sorted(periods_map.keys(), reverse=True)]
+
+
+def get_period_kpis(
+    con: duckdb.DuckDBPyConnection,
+    p_start: date,
+    p_end: date,
+    account_id: int | None = None,
+) -> tuple[float, float, list[str]]:
+    """Возвращает (доходы, расходы, список_используемых_валют) за выбранный период и счёт."""
+    acc_filter = "AND t.account_id = ?" if account_id is not None else ""
+    params = [p_start, p_end] + ([account_id] if account_id is not None else [])
+
+    row = con.execute(
+        f"""
+        SELECT
+            COALESCE(SUM(CASE WHEN c.type = 'income' THEN t.amount ELSE 0 END), 0) AS inc,
+            COALESCE(SUM(CASE WHEN c.type = 'expense' THEN t.amount ELSE 0 END), 0) AS exp
+        FROM transactions t
+        JOIN categories c ON t.category_id = c.id
+        WHERE t.tx_date BETWEEN ? AND ? {acc_filter}
+        """,
+        params,
+    ).fetchone()
+
+    cur_query = (
+        "SELECT DISTINCT a.currency FROM transactions t JOIN accounts a ON t.account_id = a.id"
+        + (" WHERE t.account_id = ?" if account_id is not None else "")
+    )
+    cur_params = [account_id] if account_id is not None else []
+    currencies = [r[0] for r in con.execute(cur_query, cur_params).fetchall()]
+
+    inc = float(row[0]) if row else 0.0
+    exp = float(row[1]) if row else 0.0
+    return inc, exp, currencies
+
+
+def get_period_category_spend(
+    con: duckdb.DuckDBPyConnection,
+    p_start: date,
+    p_end: date,
+    account_id: int | None = None,
+) -> pd.DataFrame:
+    """Возвращает расходы по категориям за период (с опциональным фильтром по счёту)."""
+    acc_filter = "AND t.account_id = ?" if account_id is not None else ""
+    params = [p_start, p_end] + ([account_id] if account_id is not None else [])
+    return con.execute(
+        f"""
+        SELECT c.name AS category, c.is_essential, SUM(t.amount) AS total
+        FROM transactions t
+        JOIN categories c ON t.category_id = c.id
+        WHERE c.type = 'expense' AND t.tx_date BETWEEN ? AND ? {acc_filter}
+        GROUP BY 1, 2
+        ORDER BY total ASC
+        """,
+        params,
+    ).df()
+
+def get_cumulative_account_balance(
+    con: duckdb.DuckDBPyConnection,
+    as_of_date: date,
+    account_id: int | None = None,
+) -> float:
+    """Считает реальный остаток на счетах на дату as_of_date (начальный баланс + все доходы - все расходы)."""
+    init_query = "SELECT COALESCE(SUM(initial_balance), 0) FROM accounts" + (
+        " WHERE id = ?" if account_id is not None else ""
+    )
+    init_params = [account_id] if account_id is not None else []
+    init_row = con.execute(init_query, init_params).fetchone()
+    init_bal = float(next(iter(init_row), 0.0)) if init_row else 0.0
+
+    tx_filter = "AND t.account_id = ?" if account_id is not None else ""
+    tx_params = [as_of_date] + ([account_id] if account_id is not None else [])
+    tx_row = con.execute(
+        f"""
+        SELECT COALESCE(
+            SUM(CASE WHEN c.type = 'income' THEN t.amount ELSE -t.amount END),
+            0
+        )
+        FROM transactions t
+        JOIN categories c ON t.category_id = c.id
+        WHERE t.tx_date <= ? {tx_filter}
+        """,
+        tx_params,
+    ).fetchone()
+    net_flow = float(next(iter(tx_row), 0.0)) if tx_row else 0.0
+    return init_bal + net_flow

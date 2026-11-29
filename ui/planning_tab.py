@@ -9,7 +9,10 @@ def render_budgets_tab(con: duckdb.DuckDBPyConnection) -> None:
     st.subheader("[%] НАСТРОЙКА БЮДЖЕТНЫХ КОНВЕРТОВ И РАСЧЁТНОГО ПЕРИОДА")
 
     cur_start_day = get_billing_start_day(con)
-    with st.expander(f"[*] Настройки расчётного периода (сейчас месяц начинается с {cur_start_day}-го числа)", expanded=False):
+    with st.expander(
+        f"[*] Настройки расчётного периода (сейчас месяц начинается с {cur_start_day}-го числа)",
+        expanded=False,
+    ):
         sc1, sc2 = st.columns([2, 1])
         new_day = sc1.number_input(
             "День начала расчётного месяца (1 = стандартный календарный месяц, 1..28)",
@@ -57,26 +60,8 @@ def render_budgets_tab(con: duckdb.DuckDBPyConnection) -> None:
                     position="inline",
                 )
             else:
-                con.execute(
-                    """
-                    INSERT INTO budget_envelopes (name, monthly_limit, rollover_enabled)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT (name) DO UPDATE SET
-                        monthly_limit = EXCLUDED.monthly_limit,
-                        rollover_enabled = EXCLUDED.rollover_enabled
-                    """,
-                    [env_name.strip(), env_limit, rollover_flag],
-                )
-                env_row = con.execute(
-                    "SELECT id FROM budget_envelopes WHERE name = ?", [env_name.strip()]
-                ).fetchone()
-                env_id = int(next(iter(env_row)))
-                con.execute("DELETE FROM envelope_categories WHERE envelope_id = ?", [env_id])
-                for c_name in selected_cats:
-                    con.execute(
-                        "INSERT INTO envelope_categories (envelope_id, category_id) VALUES (?, ?)",
-                        [env_id, exp_map[c_name]],
-                    )
+                cat_ids = [exp_map[c_name] for c_name in selected_cats]
+                queries.upsert_envelope(con, env_name, env_limit, rollover_flag, cat_ids)
                 st.session_state["last_receipt"] = {
                     "title": "БЮДЖЕТНЫЙ КОНВЕРТ СОХРАНЁН",
                     "lines": [
@@ -88,32 +73,20 @@ def render_budgets_tab(con: duckdb.DuckDBPyConnection) -> None:
                 }
                 st.rerun()
 
-    envs_df = con.execute(
-        """
-        SELECT
-            be.id,
-            be.name AS "Конверт",
-            STRING_AGG(c.name, ', ') AS "Входящие категории",
-            be.monthly_limit AS "Базовый лимит",
-            CASE WHEN be.rollover_enabled THEN 'Да (с переносом)' ELSE 'Нет (сброс)' END AS "Перенос остатка"
-        FROM budget_envelopes be
-        LEFT JOIN envelope_categories ec ON be.id = ec.envelope_id
-        LEFT JOIN categories c ON ec.category_id = c.id
-        GROUP BY be.id, be.name, be.monthly_limit, be.rollover_enabled
-        ORDER BY be.id
-        """
-    ).df()
-
+    envs_df = queries.get_envelopes_summary(con)
     if not envs_df.empty:
         st.subheader("Активные бюджетные конверты")
         render_ledger_table(envs_df.drop(columns=["id"]))
 
         del_col1, del_col2 = st.columns([2, 1])
-        del_name = del_col1.selectbox("Удалить конверт", options=envs_df["Конверт"].tolist(), label_visibility="collapsed")
+        del_name = del_col1.selectbox(
+            "Удалить конверт",
+            options=envs_df["Конверт"].tolist(),
+            label_visibility="collapsed",
+        )
         if del_col2.button("[-] Удалить выбранный"):
             target_id = int(next(iter(envs_df[envs_df["Конверт"] == del_name]["id"])))
-            con.execute("DELETE FROM envelope_categories WHERE envelope_id = ?", [target_id])
-            con.execute("DELETE FROM budget_envelopes WHERE id = ?", [target_id])
+            queries.delete_envelope(con, target_id)
             st.session_state["last_receipt"] = {
                 "title": "КОНВЕРТ УДАЛЁН",
                 "lines": [f"Удалён конверт: {del_name}"],
@@ -144,7 +117,7 @@ def render_goals_tab(con: duckdb.DuckDBPyConnection) -> None:
 
     with col_g2:
         st.subheader("[+] Пополнить цель")
-        goals_df = con.execute("SELECT id, name, current_amount, target_amount, deadline FROM goals").df()
+        goals_df = queries.get_goals(con)
         if not goals_df.empty:
             g_map = dict(zip(goals_df["name"], goals_df["id"]))
             with st.form("topup_form", clear_on_submit=True):
@@ -161,7 +134,7 @@ def render_goals_tab(con: duckdb.DuckDBPyConnection) -> None:
 
     if not goals_df.empty:
         st.subheader("Текущие цели в реестре")
-        goals_view = goals_df.drop(columns=["id"]).rename(
+        goals_view = goals_df.drop(columns=["id", "priority"]).rename(
             columns={
                 "name": "Название цели",
                 "current_amount": "Накоплено",
